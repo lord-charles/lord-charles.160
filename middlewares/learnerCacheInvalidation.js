@@ -2,6 +2,7 @@ const SchoolData = require("../models/2023Data");
 const School = require("../models/school-data");
 const redisClient = require("../config/redisConfig");
 const { scanKeys } = require("./cacheMiddleware");
+const { syncCashTransfersFromLearners } = require("../services/learnerCtSync");
 
 /**
  * Clears cached learner lists and counts for the schools and areas a learner
@@ -108,6 +109,10 @@ const learnerCacheInvalidation = (req, res, next) => {
       if (res.statusCode >= 300) return;
       // Also where they are after the change (e.g. an edited location)
       lookupLearners(areas, ids)
+        // Same learners' cash transfer records get the new names, school...
+        .then(() =>
+          req.method === "DELETE" ? 0 : syncCashTransfersFromLearners(ids)
+        )
         .then(() => invalidateAreas(areas))
         .catch((err) => console.error("[learnerCache] invalidation failed:", err.message));
     });

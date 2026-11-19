@@ -18,6 +18,9 @@ const CashTransferSchema = new mongoose.Schema(
       },
     },
     learner: {
+      // The learner's schooldata2023 _id: the reliable link between the two
+      // collections (unique IDs and references can repeat or change)
+      learnerId: { type: mongoose.Schema.Types.ObjectId, index: true },
       dob: { type: String },
       name: {
         firstName: { type: String },

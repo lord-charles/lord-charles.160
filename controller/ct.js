@@ -1,6 +1,12 @@
 const CashTransfer = require("../models/ct");
 const CTCriteria = require("../models/CTCriteria");
 const { matchesTargeting, isOpenStatus } = require("../services/ctCriteriaService");
+const {
+  syncLearnerFromCashTransfer,
+  pathsOf,
+  recordsOf,
+  toDottedSet,
+} = require("../services/learnerCtSync");
 const mongoose = require("mongoose");
 const SchoolData = require("../models/2023Data");
 const School = require("../models/school-data");
@@ -106,6 +112,7 @@ exports.createCashTransfer = async (req, res) => {
         ownership: schoolOwnership,
       },
       learner: {
+        learnerId: learner._id,
         dob: learner.dob.toString() || null,
         name: {
           firstName: learner.firstName,
@@ -138,28 +145,18 @@ exports.createCashTransfer = async (req, res) => {
       },
     };
 
-    // Check if a cash transfer for this learner and year already exists (by learnerUniqueID or reference)
-    const yearQuery = { year: cashTransferData.year };
-    const orConditions = [];
-    if (learner.learnerUniqueID) {
-      orConditions.push({ "learner.learnerUniqueID": learner.learnerUniqueID });
-    }
-    if (learner.reference) {
-      orConditions.push({ "learner.reference": learner.reference });
-    }
+    // This learner's record for the year: linked by id, or an older record
+    // whose unique ID AND reference both match. (Matching on either one alone
+    // overwrote other learners' records when unique IDs repeated.)
     const existingCashTransfer = await CashTransfer.findOne({
-      ...yearQuery,
-      $or: orConditions.length > 0 ? orConditions : [{}],
+      $and: [{ year: cashTransferData.year }, recordsOf(learner)],
     });
 
     let cashTransfer;
     if (existingCashTransfer) {
       // Update the existing record
       cashTransfer = await CashTransfer.findOneAndUpdate(
-        {
-          year: cashTransferData.year,
-          $or: orConditions.length > 0 ? orConditions : [{}],
-        },
+        { _id: existingCashTransfer._id },
         cashTransferData,
         { new: true }
       );
@@ -217,14 +214,22 @@ exports.getCashTransferById = async (req, res) => {
 // Update a cash transfer
 exports.updateCashTransfer = async (req, res) => {
   try {
+    // Only the fields sent change (a nested body used to replace whole
+    // sections such as validation)
+    const update = toDottedSet(req.body);
+    delete update._id;
     const cashTransfer = await CashTransfer.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      { $set: update },
       { new: true, runValidators: true }
     );
     if (!cashTransfer) {
       return res.status(404).json({ error: "Cash transfer not found" });
     }
+    // Validation, payment and name edits also belong on the learner record
+    await syncLearnerFromCashTransfer(cashTransfer, pathsOf(req.body)).catch((err) =>
+      console.error("[ct] learner sync failed:", err.message)
+    );
     res.status(200).json(cashTransfer);
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -1034,6 +1039,19 @@ exports.disburseCash = async (req, res) => {
 
     const currentYear = new Date().getFullYear();
 
+    // Find the record first, so a learner is never marked paid without one.
+    // By learner link (older records: unique ID AND reference), not unique ID
+    // alone, which repeats.
+    const cashTransfer = await CashTransfer.findOne({
+      $and: [{ year: currentYear, tranche }, recordsOf(learner)],
+    });
+    if (!cashTransfer) {
+      return res.status(404).json({
+        error:
+          "Cash Transfer record not found for the current year and active tranche",
+      });
+    }
+
     // Update isDisbursed
     const disbursementIndex = learner.isDisbursed.findIndex(
       (d) => d.year === currentYear
@@ -1055,19 +1073,7 @@ exports.disburseCash = async (req, res) => {
 
     await learner.save();
 
-    // Find the relevant cash transfer record
-    const cashTransfer = await CashTransfer.findOne({
-      "learner.learnerUniqueID": learner.learnerUniqueID,
-      year: currentYear,
-      tranche: tranche,
-    });
-
-    if (!cashTransfer) {
-      return res.status(404).json({
-        error:
-          "Cash Transfer record not found for the current year and active tranche",
-      });
-    }
+    if (!cashTransfer.learner.learnerId) cashTransfer.learner.learnerId = learner._id;
 
     // Update disbursement status in CashTransfer collection
     cashTransfer.amounts.approved.isDisbursed = true;
