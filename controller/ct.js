@@ -1098,7 +1098,7 @@ exports.disburseCash = async (req, res) => {
 // Returns up to 5000 records per call with minimal projection
 exports.downloadCTBatch = async (req, res) => {
   try {
-    const { state10, lastId } = req.body || {};
+    const { state10, lastId, year } = req.body || {};
     let { page = 1, limit = 5000 } = req.body || {};
 
     if (!state10) {
@@ -1111,8 +1111,8 @@ exports.downloadCTBatch = async (req, res) => {
     limit = Math.min(parseInt(limit, 10) || 5000, 5000);
     page = parseInt(page, 10) || 1;
 
-    // Always use current year
-    const currentYear = new Date().getFullYear();
+    // Year chosen on the dashboard, current year by default
+    const currentYear = parseInt(year, 10) || new Date().getFullYear();
 
     const match = {
       "location.state10": state10,
@@ -1218,6 +1218,15 @@ exports.downloadCTBatch = async (req, res) => {
       return false;
     };
 
+    // e.g. "Seeing, Walking": difficulties scored above 1 (some difficulty)
+    const disabilityTypes = (disabilities) => {
+      const d = disabilities?.[0]?.disabilities || {};
+      return Object.keys(d)
+        .filter((k) => d[k] > 1)
+        .map((k) => k.replace(/^difficulty/, "").replace(/([a-z])([A-Z])/g, "$1 $2"))
+        .join(", ");
+    };
+
     // Pre-calculate disability status for all learners to avoid repeated calculations
     const disabilityCache = new Map();
 
@@ -1272,6 +1281,8 @@ exports.downloadCTBatch = async (req, res) => {
           reference: learner?.reference,
           classInfo: learner?.classInfo,
           gender: learner?.gender,
+          hasDisability: hasDisability(learner?.disabilities),
+          disabilityTypes: disabilityTypes(learner?.disabilities),
         },
         validation: doc.validation,
         amounts: {
