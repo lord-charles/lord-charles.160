@@ -3,10 +3,11 @@ const School = require("../models/school-data");
 
 /**
  * Only learners in open schools qualify for cash transfers. A school counts
- * as open when schoolStatus.isOpen is "open" (any case) or the older
- * "Fully Functional" value; closed or unknown status schools are excluded.
+ * as open when schoolStatus.isOpen is "Open", "Yes", or "Fully Functional". Historical eligibility also
+ * considers the recorded closure date.
  */
-const OPEN_STATUS = /^(open|fully functional)$/i;
+const OPEN_STATUS = /^\s*(open|yes|fully functional)\s*$/i;
+const CLOSED_STATUS = /^\s*(closed|no)\s*$/i;
 const isOpenStatus = (status) => OPEN_STATUS.test(String(status || "").trim());
 
 const OPEN_CODES_TTL_MS = 10 * 60 * 1000;
@@ -48,8 +49,7 @@ const hasTargeting = (t) =>
  * Learner-level filter for a criteria's targeting (fields on 2023Data).
  * Ownership lives on the school, so it becomes a list of school codes.
  */
-const targetingFilter = async (t, codeCache = new Map()) => {
-  const open = await openSchoolCodes();
+const targetingFilter = async (t, open, codeCache) => {
   if (!hasTargeting(t)) return { code: { $in: open } };
   const filter = { code: { $in: open } };
   if (t.states?.length) filter.state10 = { $in: t.states };
@@ -73,11 +73,25 @@ const targetingFilter = async (t, codeCache = new Map()) => {
  * $or conditions selecting learners eligible under any of `criteria`:
  * education type + class, the disability rule per gender, and targeting.
  */
-const eligibilityConditions = async (criteria) => {
+const eligibilityConditions = async (criteria, year) => {
+  if (!criteria.length) return [];
+  // A dated closure supports earlier years. The closure year itself is
+  // excluded because there is no eligibility date within that year.
+  const open = year < new Date().getFullYear()
+    ? await School.distinct("code", {
+        $or: [
+          { "schoolStatus.isOpen": OPEN_STATUS },
+          {
+            "schoolStatus.isOpen": CLOSED_STATUS,
+            "schoolStatus.closedDate": { $gte: new Date(Date.UTC(year + 1, 0, 1)) },
+          },
+        ],
+      })
+    : await openSchoolCodes();
   const codeCache = new Map();
   const conditions = [];
   for (const c of criteria) {
-    const where = await targetingFilter(c.targeting, codeCache);
+    const where = await targetingFilter(c.targeting, open, codeCache);
     for (const cls of c.classes || []) {
       for (const [gender, key] of [["M", "male"], ["F", "female"]]) {
         conditions.push({
@@ -106,6 +120,33 @@ const matchesTargeting = (c, { state10, county28, payam28, ownership }) => {
   );
 };
 
+const targetingFields = ["ownership", "states", "counties", "payams"];
+
+const prioritizeAmountCriteria = (criteria) => [...criteria].sort((a, b) => {
+  const specificity = (rule) =>
+    targetingFields.filter((key) => rule.targeting?.[key]?.length).length;
+  return specificity(b) - specificity(a) || String(a._id).localeCompare(String(b._id));
+});
+
+const resolveApprovedAmount = (criteria, {
+  year, tranche, education, className, gender, hasDisability, location,
+}) => {
+  const genderKey = { M: "male", F: "female" }[gender];
+  if (genderKey !== "male" && genderKey !== "female") return null;
+
+  for (const rule of criteria) {
+    if (rule.academicYear !== year || rule.tranche !== tranche ||
+        rule.educationType !== education || !matchesTargeting(rule, location)) {
+      continue;
+    }
+    const cls = rule.classes?.find((entry) => entry.className === className);
+    if (cls && (!cls.requiresDisability?.[genderKey] || hasDisability)) {
+      return { amount: cls.amount, currency: rule.currency };
+    }
+  }
+  return null;
+};
+
 module.exports = {
   isOpenStatus,
   openSchoolCodes,
@@ -113,4 +154,6 @@ module.exports = {
   activeCriteria,
   eligibilityConditions,
   matchesTargeting,
+  prioritizeAmountCriteria,
+  resolveApprovedAmount,
 };

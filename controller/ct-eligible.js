@@ -17,8 +17,9 @@ exports.getEligibleLearners = async (req, res) => {
         }
 
         // Active criteria for the requested year (?year=, default current)
-        const ctCriteria = await activeCriteria(resolveYear(req));
-        const orConditions = await eligibilityConditions(ctCriteria);
+        const year = resolveYear(req);
+        const ctCriteria = await activeCriteria(year);
+        const orConditions = await eligibilityConditions(ctCriteria, year);
         if (!orConditions.length) {
             // No criteria set up for this year: nobody is eligible
             orConditions.push({ _id: null });
@@ -75,8 +76,9 @@ exports.getEligibleLearnersStats = async (req, res) => {
 
         // Find all active CT criteria
         // Active criteria for the requested year (?year=, default current)
-        const ctCriteria = await activeCriteria(resolveYear(req));
-        const orConditions = await eligibilityConditions(ctCriteria);
+        const year = resolveYear(req);
+        const ctCriteria = await activeCriteria(year);
+        const orConditions = await eligibilityConditions(ctCriteria, year);
         if (!orConditions.length) {
             // No criteria set up for this year: nobody is eligible
             orConditions.push({ _id: null });
@@ -203,8 +205,9 @@ exports.schoolWithEligibleLearners = async (req, res) => {
         }
 
         // Active criteria for the requested year (?year=, default current)
-        const ctCriteria = await activeCriteria(resolveYear(req));
-        const orConditions = await eligibilityConditions(ctCriteria);
+        const year = resolveYear(req);
+        const ctCriteria = await activeCriteria(year);
+        const orConditions = await eligibilityConditions(ctCriteria, year);
         if (!orConditions.length) {
             // No criteria set up for this year: nobody is eligible
             orConditions.push({ _id: null });

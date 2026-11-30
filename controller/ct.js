@@ -1,6 +1,11 @@
 const CashTransfer = require("../models/ct");
 const CTCriteria = require("../models/CTCriteria");
-const { matchesTargeting, isOpenStatus } = require("../services/ctCriteriaService");
+const {
+  matchesTargeting,
+  isOpenStatus,
+  prioritizeAmountCriteria,
+  resolveApprovedAmount,
+} = require("../services/ctCriteriaService");
 const {
   syncLearnerFromCashTransfer,
   pathsOf,
@@ -10,6 +15,16 @@ const {
 const mongoose = require("mongoose");
 const SchoolData = require("../models/2023Data");
 const School = require("../models/school-data");
+
+function approvedAmountForRecord(criteria, stored, context) {
+  const isDisbursed = stored?.isDisbursed === true;
+  const amount = resolveApprovedAmount(criteria, context);
+  return {
+    amount: amount?.amount ?? 0,
+    currency: amount?.currency || "SSP",
+    isDisbursed,
+  };
+}
 
 // Helper function to intelligently parse numbers from strings
 const parseNumberFromString = (value) => {
@@ -798,90 +813,6 @@ exports.getLearnerByCode = async (req, res) => {
         },
       },
       {
-        $lookup: {
-          from: "ctcriterias",
-          let: {
-            learnerTranche: "$tranche",
-            learnerClass: "$learner.classInfo.class",
-            learnerGender: "$learner.gender",
-            learnerHasDisability: "$hasDisability",
-          },
-          pipeline: [
-            {
-              $match: {
-                $expr: {
-                  $and: [
-                    { $eq: ["$tranche", "$$learnerTranche"] },
-                    { $eq: ["$isActive", true] },
-                  ],
-                },
-              },
-            },
-            {
-              $unwind: "$classes",
-            },
-            {
-              $match: {
-                $expr: {
-                  $eq: ["$classes.className", "$$learnerClass"],
-                },
-              },
-            },
-            {
-              $addFields: {
-                requiresDisabilityForGender: {
-                  $cond: [
-                    { $eq: ["$$learnerGender", "M"] },
-                    "$classes.requiresDisability.male",
-                    "$classes.requiresDisability.female",
-                  ],
-                },
-              },
-            },
-            {
-              $match: {
-                $expr: {
-                  $or: [
-                    { $eq: ["$requiresDisabilityForGender", false] },
-                    {
-                      $and: [
-                        { $eq: ["$requiresDisabilityForGender", true] },
-                        { $eq: ["$$learnerHasDisability", true] },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-            {
-              $project: {
-                amount: "$classes.amount",
-                currency: 1,
-              },
-            },
-          ],
-          as: "criteriaMatch",
-        },
-      },
-      {
-        $addFields: {
-          calculatedAmount: {
-            $cond: [
-              { $gt: [{ $size: "$criteriaMatch" }, 0] },
-              { $arrayElemAt: ["$criteriaMatch.amount", 0] },
-              0,
-            ],
-          },
-          calculatedCurrency: {
-            $cond: [
-              { $gt: [{ $size: "$criteriaMatch" }, 0] },
-              { $arrayElemAt: ["$criteriaMatch.currency", 0] },
-              "SSP",
-            ],
-          },
-        },
-      },
-      {
         $project: {
           _id: 1,
           tranche: 1,
@@ -901,15 +832,7 @@ exports.getLearnerByCode = async (req, res) => {
           hasDisability: {
             $cond: [{ $eq: ["$hasDisability", true] }, "Yes", "No"],
           },
-          amounts: {
-            approved: {
-              amount: "$calculatedAmount",
-              currency: "$calculatedCurrency",
-              isDisbursed: {
-                $ifNull: ["$amounts.approved.isDisbursed", false],
-              },
-            },
-          },
+          "amounts.approved.isDisbursed": 1,
           accountability: 1,
           approval: 1,
           year: 1,
@@ -926,6 +849,31 @@ exports.getLearnerByCode = async (req, res) => {
         success: false,
         message: "No learners found for this school code",
       });
+    }
+
+    const criteria = prioritizeAmountCriteria(await CTCriteria.find({
+      isActive: true,
+      academicYear: { $in: [...new Set(learners.map((row) => row.year))] },
+      tranche: { $in: [...new Set(learners.map((row) => row.tranche))] },
+    }).lean());
+
+    for (const row of learners) {
+      row.amounts = {
+        approved: approvedAmountForRecord(criteria, row.amounts?.approved, {
+          year: row.year,
+          tranche: row.tranche,
+          education: row.schoolType,
+          className: row.learner?.classInfo?.class,
+          gender: row.learner?.gender,
+          hasDisability: row.hasDisability === "Yes",
+          location: {
+            state10: row.state10,
+            county28: row.county28,
+            payam28: row.payam28,
+            ownership: row.schoolOwnership,
+          },
+        }),
+      };
     }
 
     res.status(200).json({
@@ -1136,6 +1084,7 @@ exports.downloadCTBatch = async (req, res) => {
       "learner.classInfo.class": 1,
       "school.code": 1,
       "school.type": 1,
+      "school.ownership": 1,
       "learner.dob": 1,
       "learner.gender": 1,
       "learner.name.firstName": 1,
@@ -1200,18 +1149,7 @@ exports.downloadCTBatch = async (req, res) => {
       });
     }
 
-    // Create optimized lookup map for criteria by tranche and class
-    const criteriaMap = new Map();
-    for (const criteria of criteriaData) {
-      for (const classInfo of criteria.classes) {
-        const key = `${criteria.tranche}-${classInfo.className}`;
-        criteriaMap.set(key, {
-          amount: classInfo.amount,
-          currency: criteria.currency,
-          requiresDisability: classInfo.requiresDisability,
-        });
-      }
-    }
+    const criteria = prioritizeAmountCriteria(criteriaData);
 
     // Optimized disability check function
     const hasDisability = (disabilities) => {
@@ -1233,46 +1171,21 @@ exports.downloadCTBatch = async (req, res) => {
         .join(", ");
     };
 
-    // Pre-calculate disability status for all learners to avoid repeated calculations
-    const disabilityCache = new Map();
-
     // Process documents with optimized calculations
     const processedData = new Array(docs.length);
     for (let i = 0; i < docs.length; i++) {
       const { _id, ...doc } = docs[i];
       const learner = doc.learner;
-      const criteriaKey = `${doc.tranche}-${learner?.classInfo?.class}`;
-      const criteria = criteriaMap.get(criteriaKey);
-
-      let approvedAmount = 0;
-      let currency = "SSP";
-
-      if (criteria && learner) {
-        const gender = learner.gender;
-
-        // Use cache for disability check to avoid repeated calculations
-        let learnerHasDisability = false;
-        if (learner.disabilities) {
-          const disabilityKey = JSON.stringify(learner.disabilities);
-          if (disabilityCache.has(disabilityKey)) {
-            learnerHasDisability = disabilityCache.get(disabilityKey);
-          } else {
-            learnerHasDisability = hasDisability(learner.disabilities);
-            disabilityCache.set(disabilityKey, learnerHasDisability);
-          }
-        }
-
-        // Optimized qualification check
-        const qualifies =
-          (gender === "F" && !criteria.requiresDisability.female) ||
-          (gender === "M" &&
-            (!criteria.requiresDisability.male || learnerHasDisability));
-
-        if (qualifies) {
-          approvedAmount = criteria.amount;
-          currency = criteria.currency;
-        }
-      }
+      const learnerHasDisability = hasDisability(learner?.disabilities);
+      const approved = approvedAmountForRecord(criteria, doc.amounts?.approved, {
+        year: doc.year,
+        tranche: doc.tranche,
+        education: doc.school?.type,
+        className: learner?.classInfo?.class,
+        gender: learner?.gender,
+        hasDisability: learnerHasDisability,
+        location: { ...doc.location, ownership: doc.school?.ownership },
+      });
 
       // Create optimized output object without spread operator for better performance
       processedData[i] = {
@@ -1287,17 +1200,11 @@ exports.downloadCTBatch = async (req, res) => {
           reference: learner?.reference,
           classInfo: learner?.classInfo,
           gender: learner?.gender,
-          hasDisability: hasDisability(learner?.disabilities),
+          hasDisability: learnerHasDisability,
           disabilityTypes: disabilityTypes(learner?.disabilities),
         },
         validation: doc.validation,
-        amounts: {
-          approved: {
-            amount: approvedAmount,
-            currency: currency,
-            isDisbursed: doc.amounts?.approved?.isDisbursed || false,
-          },
-        },
+        amounts: { approved },
       };
     }
 
