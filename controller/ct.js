@@ -5,6 +5,7 @@ const {
   isOpenStatus,
   prioritizeAmountCriteria,
   resolveApprovedAmount,
+  amountFor,
 } = require("../services/ctCriteriaService");
 const {
   syncLearnerFromCashTransfer,
@@ -22,6 +23,7 @@ function approvedAmountForRecord(criteria, stored, context) {
   return {
     amount: amount?.amount ?? 0,
     currency: amount?.currency || "SSP",
+    withDisabilityRate: !!amount?.withDisabilityRate,
     isDisbursed,
   };
 }
@@ -154,7 +156,14 @@ exports.createCashTransfer = async (req, res) => {
       },
       amounts: {
         approved: {
-          amount: classCriterion.amount,
+          // Learners with a disability get the class's disability amount
+          amount: amountFor(
+            classCriterion,
+            learner.isWithDisability === true ||
+              Object.values(learner.disabilities?.[0]?.disabilities || {}).some(
+                (v) => typeof v === "number" && v > 1
+              )
+          ),
           currency: criteria.currency,
         },
       },
@@ -289,6 +298,7 @@ exports.getStatCardData = async (req, res) => {
       criteria.classes.forEach((classInfo) => {
         amountMap[classInfo.className] = {
           amount: classInfo.amount,
+          amountWithDisability: classInfo.amountWithDisability,
           requiresDisability: classInfo.requiresDisability,
         };
       });
@@ -340,7 +350,9 @@ exports.getStatCardData = async (req, res) => {
         (_id.gender === "M" &&
           classData.requiresDisability.male &&
           _id.hasDisability);
-      if (qualifies) totalAmountDisbursed += classData.amount * count;
+      if (qualifies) {
+        totalAmountDisbursed += amountFor(classData, _id.hasDisability) * count;
+      }
     });
 
     // Simple aggregation pipeline for other stats

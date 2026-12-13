@@ -17,6 +17,9 @@ const ctcriteriaSchema = new mongoose.Schema(
           female: { type: Boolean, default: false },
         },
         amount: { type: Number, required: true, min: 0 },
+        // Optional, usually higher: paid instead of `amount` to learners
+        // with a disability. Empty means they get `amount` too.
+        amountWithDisability: { type: Number, min: 0 },
       },
     ],
     isActive: {

@@ -128,6 +128,12 @@ const prioritizeAmountCriteria = (criteria) => [...criteria].sort((a, b) => {
   return specificity(b) - specificity(a) || String(a._id).localeCompare(String(b._id));
 });
 
+/** A class's amount for this learner: the disability amount when set. */
+const amountFor = (cls, hasDisability) =>
+  hasDisability && cls?.amountWithDisability != null
+    ? cls.amountWithDisability
+    : cls?.amount;
+
 const resolveApprovedAmount = (criteria, {
   year, tranche, education, className, gender, hasDisability, location,
 }) => {
@@ -141,7 +147,12 @@ const resolveApprovedAmount = (criteria, {
     }
     const cls = rule.classes?.find((entry) => entry.className === className);
     if (cls && (!cls.requiresDisability?.[genderKey] || hasDisability)) {
-      return { amount: cls.amount, currency: rule.currency };
+      return {
+        amount: amountFor(cls, hasDisability),
+        currency: rule.currency,
+        // The class's disability amount was used (not the standard one)
+        withDisabilityRate: !!hasDisability && cls.amountWithDisability != null,
+      };
     }
   }
   return null;
@@ -156,4 +167,5 @@ module.exports = {
   matchesTargeting,
   prioritizeAmountCriteria,
   resolveApprovedAmount,
+  amountFor,
 };
